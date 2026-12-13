@@ -30,6 +30,12 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(700);
 /// armin-hook crate version — a change restarts the daemon so engine and
 /// hook always ship as one version.
 pub const HOOK_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// `engine.log` is appended to by every daemon the project ever starts;
+/// past this size it is rotated to `engine.log.1` (one generation kept).
+const MAX_ENGINE_LOG_BYTES: u64 = 1024 * 1024;
+/// Session progress files untouched for this long are removed (a session
+/// resumed after that merely re-reads its transcript tail).
+pub const SESSION_FILE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 // ── State files ──────────────────────────────────────────────────────────────
 
@@ -92,22 +98,26 @@ pub fn project_key(cwd: &Path) -> String {
     cwd.to_string_lossy().to_string()
 }
 
-/// Directory holding this project's state files.
+/// Directory holding this project's state files (hooks get it from
+/// `Daemon::state_dir`, resolved once by `ensure`).
+#[cfg(test)]
 pub fn state_dir(cwd: &Path) -> PathBuf {
-    let key = project_key(cwd);
-    let slug = format!("{}-{}", util::slugify(&key), util::short_hash(&key));
+    state_dir_for_key(&project_key(cwd))
+}
+
+fn state_dir_for_key(key: &str) -> PathBuf {
+    let slug = format!("{}-{}", util::slugify(key), util::short_hash(key));
     state_root().join(slug)
 }
 
-/// Sled database directory for the project graph.
-fn db_file(cwd: &Path) -> PathBuf {
-    let key = project_key(cwd);
+/// Sled database directory for the project graph (`key`: `project_key`).
+fn db_file(key: &str) -> PathBuf {
     let db_dir = std::env::var("ARMIN_DB_DIR")
         .ok()
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(data_root);
-    db_dir.join(format!("{}.db", util::slugify(&key)))
+    db_dir.join(format!("{}.db", util::slugify(key)))
 }
 
 // ── Locking ──────────────────────────────────────────────────────────────────
@@ -245,6 +255,9 @@ fn flag_is_true(value: &str) -> bool {
 pub struct Daemon {
     pub port: u16,
     pub token: String,
+    /// The project's state directory (resolved once per hook invocation —
+    /// it costs a `git` subprocess).
+    pub state_dir: PathBuf,
 }
 
 impl Daemon {
@@ -276,6 +289,40 @@ pub fn write_session(dir: &Path, session_id: &str, state: &SessionState) {
     }
 }
 
+/// Remove per-session progress files not modified within `max_age`. Every
+/// Claude Code session leaves one behind, so without pruning the state dir
+/// grows by one file per session forever. Returns the number removed.
+pub fn prune_sessions(dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("session-") && name.ends_with(".json")) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > max_age);
+        if stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Keep `engine.log` bounded: rotate it to `engine.log.1` once it exceeds
+/// `max_bytes` (the previous `.1` generation is replaced).
+fn rotate_log(path: &Path, max_bytes: u64) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > max_bytes) {
+        let _ = std::fs::rename(path, path.with_extension("log.1"));
+    }
+}
+
 /// Probe whether an engine answers at `port` with `token`.
 pub fn probe(port: u16, token: &str) -> bool {
     let url = format!("http://127.0.0.1:{port}/api/v1/health");
@@ -287,7 +334,8 @@ pub fn probe(port: u16, token: &str) -> bool {
 /// missing binary, failed spawn). Best-effort by design: hooks must never
 /// fail the harness.
 pub fn ensure(cwd: &Path, debug: bool) -> Option<Daemon> {
-    let dir = state_dir(cwd);
+    let key = project_key(cwd);
+    let dir = state_dir_for_key(&key);
     std::fs::create_dir_all(&dir).ok()?;
     let _lock = FileLock::acquire(&dir.join(".engine.lock"))?;
     logln(debug, &format!("ensure: lock held at {}", dir.display()));
@@ -295,7 +343,7 @@ pub fn ensure(cwd: &Path, debug: bool) -> Option<Daemon> {
     if let Some(state) = read_state(&dir) {
         if state.hook_version == HOOK_VERSION && probe(state.port, &state.token) {
             logln(debug, &format!("daemon alive on port {}", state.port));
-            return Some(Daemon { port: state.port, token: state.token });
+            return Some(Daemon { port: state.port, token: state.token, state_dir: dir });
         }
         // Version changed (plugin update) or daemon died: retire the old
         // process if it still exists; a fresh engine takes over the graph.
@@ -312,18 +360,18 @@ pub fn ensure(cwd: &Path, debug: bool) -> Option<Daemon> {
     // A pinned port that failed once stays failed for this state dir —
     // later starts auto-assign (mirrors the opencode plugin).
     if let Some(pinned) = pinned_port {
-        if let Some(daemon) = spawn_engine(cwd, &dir, Some(pinned), debug) {
+        if let Some(daemon) = spawn_engine(&key, &dir, Some(pinned), debug) {
             return Some(daemon);
         }
     }
-    spawn_engine(cwd, &dir, None, debug)
+    spawn_engine(&key, &dir, None, debug)
 }
 
 /// Spawn the engine, wait for the port handshake, and record the state file.
-fn spawn_engine(cwd: &Path, dir: &Path, pinned_port: Option<u16>, debug: bool) -> Option<Daemon> {
+fn spawn_engine(key: &str, dir: &Path, pinned_port: Option<u16>, debug: bool) -> Option<Daemon> {
     let engine = engine_bin()?;
     std::fs::create_dir_all(dir).ok()?;
-    let db_path = db_file(cwd);
+    let db_path = db_file(key);
 
     let token = crate::util::random_token();
     let mut cmd = std::process::Command::new(&engine);
@@ -360,7 +408,7 @@ fn spawn_engine(cwd: &Path, dir: &Path, pinned_port: Option<u16>, debug: bool) -
                 hook_version: HOOK_VERSION.into(),
                 started_at: util::unix_secs(),
             };
-            let daemon = Daemon { port, token: state.token.clone() };
+            let daemon = Daemon { port, token: state.token.clone(), state_dir: dir.to_path_buf() };
             let _ = std::fs::write(
                 dir.join("engine.json"),
                 serde_json::to_string(&state).unwrap_or_default(),
@@ -389,6 +437,7 @@ fn configure_detached(cmd: &mut std::process::Command, dir: &Path) {
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        rotate_log(&dir.join("engine.log"), MAX_ENGINE_LOG_BYTES);
         if let Ok(log) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -572,6 +621,40 @@ mod tests {
         let state = read_session(dir.path(), "nope");
         assert_eq!(state.cursor, 0);
         assert!(state.recent_files.is_empty());
+    }
+
+    #[test]
+    fn prune_sessions_removes_only_stale_session_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SessionState::default();
+        write_session(dir.path(), "old", &state);
+        write_session(dir.path(), "fresh", &state);
+        std::fs::write(dir.path().join("engine.json"), "{}").unwrap();
+        let old = std::fs::File::options()
+            .write(true)
+            .open(dir.path().join("session-old.json"))
+            .unwrap();
+        old.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        drop(old);
+
+        assert_eq!(prune_sessions(dir.path(), Duration::from_secs(60)), 1);
+        assert!(!dir.path().join("session-old.json").exists());
+        assert!(dir.path().join("session-fresh.json").exists());
+        assert!(dir.path().join("engine.json").exists(), "non-session files kept");
+    }
+
+    #[test]
+    fn rotate_log_caps_engine_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("engine.log");
+        std::fs::write(&log, "x".repeat(10)).unwrap();
+        rotate_log(&log, 100);
+        assert!(log.exists(), "under the cap: untouched");
+        std::fs::write(&log, "y".repeat(200)).unwrap();
+        rotate_log(&log, 100);
+        assert!(!log.exists());
+        assert_eq!(std::fs::read_to_string(dir.path().join("engine.log.1")).unwrap().len(), 200);
     }
 
     fn run_git(dir: &Path, args: &[&str]) {

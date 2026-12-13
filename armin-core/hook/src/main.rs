@@ -139,13 +139,15 @@ fn handle_session_start(input: Option<&HookInput>) -> anyhow::Result<()> {
     // Deterministic parse on the engine side (content-hash IDs, idempotent).
     daemon::logln(debug, &format!("session-start (source: {:?})", input.source));
     import_doc_if_empty(&daemon, &cwd);
+    // Each session leaves a progress file behind; drop long-idle ones.
+    daemon::prune_sessions(&daemon.state_dir, daemon::SESSION_FILE_MAX_AGE);
 
-    let mut session = daemon::read_session(&state_dir(&cwd), &input.session_id);
+    let mut session = daemon::read_session(&daemon.state_dir, &input.session_id);
     if let Some(brief) = fetch_brief(&daemon, &session.recent_files) {
         let hash = util::short_hash(&brief);
         print_injection(&brief);
         session.brief_hash = hash;
-        daemon::write_session(&state_dir(&cwd), &input.session_id, &session);
+        daemon::write_session(&daemon.state_dir, &input.session_id, &session);
     }
     Ok(())
 }
@@ -165,7 +167,7 @@ fn handle_user_prompt_submit(input: Option<&HookInput>) -> anyhow::Result<()> {
     }
 
     // 2. Flush assistant prose that appeared since the last turn.
-    let mut session = daemon::read_session(&state_dir(&cwd), &input.session_id);
+    let mut session = daemon::read_session(&daemon.state_dir, &input.session_id);
     if let Some(path) = input.transcript_path.as_deref() {
         if let Some(tail) =
             transcript::read_new(Path::new(path), session.cursor, MAX_TRANSCRIPT_EVENTS)
@@ -191,7 +193,7 @@ fn handle_user_prompt_submit(input: Option<&HookInput>) -> anyhow::Result<()> {
         }
     }
 
-    daemon::write_session(&state_dir(&cwd), &input.session_id, &session);
+    daemon::write_session(&daemon.state_dir, &input.session_id, &session);
     Ok(())
 }
 
@@ -212,7 +214,7 @@ fn handle_post_tool_use(input: Option<&HookInput>) -> anyhow::Result<()> {
         .unwrap_or_default();
 
     // Ring of recently touched files — scopes the brief's "Binding here".
-    let mut session = daemon::read_session(&state_dir(&cwd), &input.session_id);
+    let mut session = daemon::read_session(&daemon.state_dir, &input.session_id);
     for file in &files {
         session.recent_files.retain(|f| f != file);
     }
@@ -229,7 +231,7 @@ fn handle_post_tool_use(input: Option<&HookInput>) -> anyhow::Result<()> {
     let text = format!("{} {}", tool_name, util::truncate(&summary, 400));
     capture(&daemon, &input.session_id, EventKind::ToolCall, "agent", &text, Some(&tool_name), &files);
 
-    daemon::write_session(&state_dir(&cwd), &input.session_id, &session);
+    daemon::write_session(&daemon.state_dir, &input.session_id, &session);
     Ok(())
 }
 
@@ -255,10 +257,6 @@ fn handle_post_compact(input: Option<&HookInput>) -> anyhow::Result<()> {
 fn debug_enabled() -> bool {
     std::env::var("ARMIN_DEBUG").as_deref() == Ok("1")
         || daemon::option_enabled("CLAUDE_PLUGIN_OPTION_DEBUG")
-}
-
-fn state_dir(cwd: &Path) -> PathBuf {
-    daemon::state_dir(cwd)
 }
 
 /// Build and POST one event. Fire-and-forget: failures are ignored.
@@ -329,7 +327,13 @@ If a new request conflicts with a decision or rule below, say so explicitly befo
 /// idempotent on the engine side).
 fn import_doc_if_empty(daemon: &Daemon, cwd: &Path) {
     let base = format!("{}/api/v1", daemon.base_url());
-    let snap = daemon::get_json(&format!("{base}/snapshot"), &daemon.token, daemon::HTTP_TIMEOUT);
+    // Ask for at most one node: the full /snapshot would serialize (and this
+    // process parse) the whole graph just to test for emptiness.
+    let snap = daemon::get_json(
+        &format!("{base}/recent?nodes=1&edges=0"),
+        &daemon.token,
+        daemon::HTTP_TIMEOUT,
+    );
     let node_count = snap
         .as_ref()
         .and_then(|s| s.get("nodes"))
