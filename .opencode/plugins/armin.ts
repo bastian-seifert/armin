@@ -825,7 +825,8 @@ async function startArmin(
   // No LLM, no network beyond the local sidecar.
   void (async () => {
     try {
-      const snap = await api.get<{ nodes: unknown[] }>("/snapshot")
+      // At most one node: /snapshot would serialize the whole graph.
+      const snap = await api.get<{ nodes: unknown[] }>("/recent?nodes=1&edges=0")
       if (!snap || (snap.nodes?.length ?? 0) > 0) return
       const fs = await import("node:fs")
       const doc = ["AGENTS.md", "CLAUDE.md"]

@@ -335,11 +335,15 @@ impl GraphStore {
             .take(node_count)
             .filter_map(|id| inner.id_to_node.get(id).map(|&idx| inner.graph[idx].clone()))
             .collect();
+        if edge_count == 0 {
+            return GraphSnapshot { nodes, edges: Vec::new() };
+        }
         let node_ids: HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
-        let mut edge_indices: Vec<EdgeIndex<GraphIx>> = inner.graph.edge_indices().collect();
-        edge_indices.reverse();
-        let edges: Vec<ArgumentEdge> = edge_indices
-            .into_iter()
+        // Newest first, lazily — no index buffer the size of the whole graph.
+        let edges: Vec<ArgumentEdge> = inner
+            .graph
+            .edge_indices()
+            .rev()
             .map(|i| &inner.graph[i])
             .filter(|e| {
                 node_ids.contains(e.source_node_id.as_str())

@@ -39,10 +39,8 @@ struct Message {
 /// bare string).
 fn texts_from_content(content: &serde_json::Value, out: &mut Vec<String>) {
     match content {
-        serde_json::Value::String(s) => {
-            if !s.trim().is_empty() {
-                out.push(s.clone());
-            }
+        serde_json::Value::String(s) if !s.trim().is_empty() => {
+            out.push(s.clone());
         }
         serde_json::Value::Array(blocks) => {
             for block in blocks {
